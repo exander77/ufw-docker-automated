@@ -47,6 +47,7 @@ func CreateUfwRule(ch <-chan *types.ContainerJSON, c *cache.Cache) {
 
 		// Handle inbound rules
 		for port, portMaps := range container.HostConfig.PortBindings {
+            containerPort := port.Port()
 			// List is non empty if port is published
 			if len(portMaps) > 0 {
 				ufwRules := []UfwRule{}
@@ -66,6 +67,10 @@ func CreateUfwRule(ch <-chan *types.ContainerJSON, c *cache.Cache) {
 
 						// Example: 172.10.5.0-LAN or 172.10.5.0-80
 						if len(ip) == 2 {
+                            labelPort := ip[1]
+                            if (labelPort != containerPort) {
+                                continue
+                            }
 							if _, err := strconv.Atoi(ip[1]); err == nil {
 								// case: 172.10.5.0-80
 								ufwRules = append(ufwRules, UfwRule{CIDR: ip[0], Port: ip[1], Proto: port.Proto()})
