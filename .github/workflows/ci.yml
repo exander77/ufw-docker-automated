@@ -13,8 +13,7 @@ jobs:
     strategy:
       matrix:
         go-version:
-          - 1.18.x
-          - 1.19.x
+          - 1.24.10
         platform:
           - ubuntu-22.04
     runs-on: "${{ matrix.platform }}"
@@ -32,5 +31,8 @@ jobs:
       - name: Verification
         run: go mod verify
 
+      - name: Test
+        run: go test -mod=readonly ./...
+
       - name: Build
-        run: go build -o ufw-docker-automated github.com/shinebayar-g/ufw-docker-automated
+        run: go build -mod=readonly -o ufw-docker-automated github.com/shinebayar-g/ufw-docker-automated

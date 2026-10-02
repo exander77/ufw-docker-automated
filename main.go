@@ -1,7 +1,7 @@
 package main
 
 import (
-	"github.com/docker/docker/api/types"
+	"github.com/docker/docker/api/types/container"
 	"github.com/patrickmn/go-cache"
 	"github.com/rs/zerolog/log"
 	"github.com/shinebayar-g/ufw-docker-automated/logger"
@@ -17,7 +17,7 @@ func main() {
 	} else {
 		log.Info().Msg("ufw-docker-automated: Connected to the Docker Engine.")
 	}
-	createChannel := make(chan *types.ContainerJSON)
+	createChannel := make(chan *container.InspectResponse)
 	deleteChannel := make(chan string)
 	trackedContainers := cache.New(cache.NoExpiration, 0)
 
@@ -31,7 +31,7 @@ func main() {
 		select {
 		case msg := <-messages:
 			if msg.Action == "start" {
-				container, err := client.ContainerInspect(*ctx, msg.ID)
+				container, err := client.ContainerInspect(*ctx, msg.Actor.ID)
 				if err != nil {
 					log.Error().Err(err).Msg("ufw-docker-automated: Couldn't inspect container.")
 					continue
@@ -39,7 +39,7 @@ func main() {
 				createChannel <- &container
 			}
 			if msg.Action == "die" {
-				deleteChannel <- msg.ID[:12]
+				deleteChannel <- msg.Actor.ID[:12]
 			}
 		case err := <-errors:
 			if err != nil {
