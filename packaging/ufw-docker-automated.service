@@ -1,0 +1,19 @@
+[Unit]
+Description=Reconcile Docker container firewall rules with UFW
+Documentation=https://github.com/shinebayar-g/ufw-docker-automated
+After=docker.service ufw.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/usr/bin/ufw-docker-automated
+ExecReload=/usr/bin/ufw-docker-automated reload
+Restart=on-failure
+RestartSec=5s
+TimeoutStartSec=3min
+TimeoutStopSec=30s
+
+[Install]
+WantedBy=multi-user.target

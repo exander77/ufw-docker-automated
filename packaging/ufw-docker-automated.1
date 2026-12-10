@@ -1,0 +1,89 @@
+.TH UFW-DOCKER-AUTOMATED 1 "October 2026" "ufw-docker-automated" "System Administration"
+.SH NAME
+ufw-docker-automated \- reconcile UFW rules with running Docker containers
+.SH SYNOPSIS
+.B ufw-docker-automated
+.RI [ run ] " [options]"
+.br
+.B ufw-docker-automated reload
+.RI [ options ]
+.br
+.B ufw-docker-automated check
+.RI [ options ]
+.br
+.B ufw-docker-automated --version
+.SH DESCRIPTION
+Manages UFW forwarding rules for running containers with UFW_MANAGED labels.
+By default, runs in the foreground, listening for Docker events and periodically
+reconciling the firewall. Compose metadata identifies configuration files for
+refreshing service labels. Docker Compose v2 must be installed to read them.
+.PP
+The reload command reconciles once, adding missing rules and removing stale
+managed rules. Unmanaged firewall rules are preserved.
+.PP
+The check command validates UFW configuration files, active UFW status, and
+loaded Docker/UFW forwarding hooks and deny paths without changing the firewall.
+IPv6 checks apply when UFW enables IPv6. Missing or unverified prerequisites
+produce a nonzero exit status. Installation runs this check and prints warnings,
+skipping automatic service restart on failure while completing package setup.
+The check targets iptables integration and does not certify custom subnet
+coverage or Docker's native nftables backend.
+.SH OPTIONS
+.TP
+.B --dry-run
+Used with reload. Print the proposed changes without modifying the firewall.
+.TP
+.B --compose=false
+Use the labels on running containers without reading Compose source files.
+.TP
+.BI --timeout " duration"
+Set the timeout for each check or reconciliation, including waiting for its lock.
+Default: 2m.
+.TP
+.BI --interval " duration"
+Set the daemon's periodic reconciliation interval. Default: 30s.
+.TP
+.BI --lock-file " path"
+Override the lock file that serializes firewall changes between processes.
+All instances managing the same firewall must use the same lock file.
+.TP
+.B --version
+Print the program version and exit.
+.TP
+.B --help
+Print command usage.
+.SH EXAMPLES
+Check installation prerequisites:
+.PP
+.nf
+  sudo ufw-docker-automated check
+.fi
+.PP
+Preview reconciliation:
+.PP
+.nf
+  sudo ufw-docker-automated reload --dry-run
+.fi
+.PP
+Apply reconciliation:
+.PP
+.nf
+  sudo ufw-docker-automated reload
+.fi
+.PP
+After configuring Docker/UFW forwarding, enable the installed service:
+.PP
+.nf
+  sudo systemctl enable --now ufw-docker-automated.service
+.fi
+.SH FILES
+.I /usr/share/doc/ufw-docker-automated/README.Debian
+.RS
+Package setup and service instructions.
+.RE
+.SH SEE ALSO
+.BR ufw (8),
+.BR docker (1),
+.BR systemctl (1)
+.PP
+https://github.com/shinebayar-g/ufw-docker-automated

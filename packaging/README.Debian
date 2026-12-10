@@ -1,0 +1,71 @@
+ufw-docker-automated
+====================
+
+The package installs /usr/bin/ufw-docker-automated and a systemd service.
+It does not start an inactive service, enable the service or UFW, or change the
+host's Docker/UFW forwarding configuration.
+
+Existing manual installations are migrated automatically. A legacy full unit at
+/etc/systemd/system/ufw-docker-automated.service and its service-specific drop-ins
+are backed up. The full unit is replaced by a link to the packaged unit in
+/usr/lib/systemd/system, preserving existing enablement links. The packaged unit
+runs as root and executes /usr/bin/ufw-docker-automated.
+
+The old /usr/local/bin/ufw-docker-automated executable or symlink is backed up and
+removed, so shell commands also use the packaged binary. Symlink targets are
+left intact. Backups live in private migration.* directories under
+/var/lib/ufw-docker-automated/legacy-systemd and are retained after removal/purge.
+Review old environment settings before reapplying them as packaged-service
+drop-ins. Normal overrides of the packaged service survive later upgrades.
+Orphaned drop-ins with execution directives pointing to the old /usr/local/bin
+binary are also archived and removed.
+Service masks are preserved. Uninstalling removes only the compatibility link
+created by migration if it still points to the packaged unit; it does not restore
+the old service or binary.
+
+Installation and upgrades run a read-only check of after.rules, enabled IPv6
+after6.rules, UFW active status, and the loaded Docker/UFW hooks and deny paths.
+Missing or unverified prerequisites print warnings. Package configuration still
+completes, but automatic service restart is skipped. No rules are installed or
+rewritten by the check. Image/chroot installations can be checked once booted.
+The checker targets iptables integration, including iptables-nft, and cannot
+certify custom subnet coverage or Docker's native nftables backend.
+
+Before starting:
+  1. Configure Docker/UFW forwarding as described in the project README.
+  2. Ensure Docker Engine is available locally and your containers have the
+     UFW_MANAGED and other UFW_* labels needed for their firewall policy.
+  3. Install Docker Compose v2 to read Compose configuration from the paths
+     recorded in container metadata. Those files must be readable on this host.
+     Rendered JSON and YAML are supported, including Compose v2.25.0's YAML
+     output despite requesting JSON. Invalid output aborts before rule changes.
+  4. Check the setup, preview changes, then enable the service:
+
+       sudo ufw-docker-automated check
+       sudo ufw-docker-automated reload --dry-run
+       sudo systemctl enable --now ufw-docker-automated.service
+
+Reconcile immediately:
+  sudo ufw-docker-automated reload
+  sudo systemctl reload ufw-docker-automated.service
+
+Inspect service logs:
+  journalctl -u ufw-docker-automated.service
+
+The daemon runs as root because UFW needs root access. It retries Docker
+connections, so a Docker daemon restart does not require restarting this service.
+Installation and upgrades restart the service only if it is already running,
+the prerequisite check succeeds, and systemd reloads the installed unit. This
+includes the first package installation over a running manual systemd service.
+After fixing warnings, rerun the check and explicitly start or restart the
+service. An old running process continues until that restart succeeds.
+If systemd cannot reload its unit files, the old binary is retained for the
+cached legacy service, and package configuration reports failure. Fix the
+reload error and rerun:
+  sudo dpkg --configure ufw-docker-automated
+to complete binary cleanup.
+Stopping or uninstalling the service leaves existing firewall rules in place.
+Manually launched copies outside this systemd service must be stopped separately.
+
+Project documentation:
+  https://github.com/shinebayar-g/ufw-docker-automated

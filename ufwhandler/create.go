@@ -1,266 +1,306 @@
 package ufwhandler
 
 import (
-	"bytes"
 	"fmt"
-	"net"
-	"os/exec"
-	"strconv"
+	"net/netip"
+	"sort"
 	"strings"
+	"unicode"
 
 	"github.com/docker/docker/api/types/container"
-	"github.com/patrickmn/go-cache"
-	"github.com/rs/zerolog/log"
 )
 
-func checkIP(ip string) (bool, bool) {
-	ipParsed := net.ParseIP(ip)
-	validIP := ipParsed != nil
-	isIPv6 := validIP && ipParsed.To4() == nil
-	return net.ParseIP(ip) != nil, isIPv6
+type requestedRule struct {
+	address string
+	family  int
+	port    string
+	comment string
 }
 
-func checkCIDR(cidr string) (bool, bool) {
-	ipParsed, _, err := net.ParseCIDR(cidr)
-	validIP := err == nil
-	isIPv6 := validIP && ipParsed.To4() == nil
-	return err == nil, isIPv6
+type publishedPort struct {
+	port  string
+	proto string
 }
 
-func createAllowInRules(ufwRules *[]UfwRule, containerIPs *map[string]string, containerName string, containerID string) {
-	for _, rule := range *ufwRules {
-		for dnetwork, containerIP := range *containerIPs {
-			// Checking if an IP Exists
-			if containerIP == "" {
-				continue
-			}
-			cmd := exec.Command("sudo", "ufw", "route", "allow", "proto", rule.Proto, "from", rule.CIDR, "to", containerIP, "port", rule.Port, "comment", containerName+":"+containerID+rule.Comment)
-			log.Info().Msg("ufw-docker-automated: Adding inbound rule (docker network :" + dnetwork + "): " + cmd.String())
-
-			var stdout, stderr bytes.Buffer
-			cmd.Stdout = &stdout
-			cmd.Stderr = &stderr
-			err := cmd.Run()
-
-			if err != nil || stderr.String() != "" {
-				log.Error().Err(err).Msg("ufw error: " + stderr.String())
-			} else {
-				log.Info().Msg("ufw: " + stdout.String())
-			}
+// DesiredRules constructs a complete, deterministic snapshot without modifying
+// the firewall. Invalid inspection data invalidates the entire snapshot so
+// callers never remove working rules using incomplete discovery.
+func DesiredRules(containers []container.InspectResponse) ([]Rule, error) {
+	rules := make(map[string]Rule)
+	for index, inspected := range containers {
+		if inspected.ContainerJSONBase == nil || inspected.State == nil {
+			return nil, fmt.Errorf("container inspection %d has no identity or state", index)
 		}
-	}
-}
-
-func createAllowOutRules(ufwRules *[]UfwRule, containerIPs *map[string]string, containerName string, containerID string) {
-	for _, rule := range *ufwRules {
-		var cmd *exec.Cmd
-
-		for dnetwork, containerIP := range *containerIPs {
-			// Checking if an IP Exists
-			if containerIP == "" {
-				continue
-			}
-			if rule.Port == "" {
-				cmd = exec.Command("sudo", "ufw", "route", "allow", "from", containerIP, "to", rule.CIDR, "comment", containerName+":"+containerID+rule.Comment)
-			} else {
-				cmd = exec.Command("sudo", "ufw", "route", "allow", "from", containerIP, "to", rule.CIDR, "port", rule.Port, "comment", containerName+":"+containerID+rule.Comment)
-			}
-			log.Info().Msg("ufw-docker-automated: Adding outbound rule (docker network :" + dnetwork + "): " + cmd.String())
-
-			var stdout, stderr bytes.Buffer
-			cmd.Stdout = &stdout
-			cmd.Stderr = &stderr
-			err := cmd.Run()
-
-			if err != nil || stderr.String() != "" {
-				log.Error().Err(err).Msg("ufw error: " + stderr.String())
-			} else {
-				log.Info().Msg("ufw: " + stdout.String())
-			}
-		}
-	}
-}
-
-func createDenyOutRules(containerIPs *map[string]string, containerName string, containerID string) {
-	for dnetwork, containerIP := range *containerIPs {
-		cmd := exec.Command("sudo", "ufw", "route", "deny", "from", containerIP, "to", "any", "comment", containerName+":"+containerID)
-		log.Info().Msg("ufw-docker-automated: Adding outbound rule (docker network :" + dnetwork + "): " + cmd.String())
-
-		var stdout, stderr bytes.Buffer
-		cmd.Stdout = &stdout
-		cmd.Stderr = &stderr
-		err := cmd.Run()
-
-		if err != nil || stderr.String() != "" {
-			log.Error().Err(err).Msg("ufw error: " + stderr.String())
-		} else {
-			log.Info().Msg("ufw: " + stdout.String())
-		}
-	}
-}
-
-func CreateUfwRule(ch <-chan *container.InspectResponse, c *cache.Cache) {
-	for container := range ch {
-		containerName := strings.Replace(container.Name, "/", "", 1) // container name appears with prefix "/"
-		containerID := container.ID[:12]
-		containerIPv4s := map[string]string{}
-		containerIPv6s := map[string]string{}
-		// Works for both docker-compose and docker run
-		for networkName, network := range container.NetworkSettings.Networks {
-			containerIPv4s[networkName] = network.IPAddress
-			containerIPv6s[networkName] = network.GlobalIPv6Address
-		}
-
-		if len(containerIPv4s) == 0 && len(containerIPv6s) == 0 {
-			log.Error().Msg("ufw-docker-automated: Couldn't detect the container IP address.")
+		if !inspected.State.Running || inspected.State.Restarting || inspected.State.Dead || inspected.State.Status == "restarting" {
 			continue
 		}
-
-		cachedContainer := TrackedContainer{
-			Name:           containerName,
-			IPAddressMapV4: containerIPv4s,
-			IPAddressMapV6: containerIPv6s,
-			Labels:         container.Config.Labels,
+		if inspected.Config == nil {
+			return nil, fmt.Errorf("running container %q has no configuration", inspected.ID)
 		}
-
-		c.Set(containerID, &cachedContainer, cache.NoExpiration)
-
-		// Handle inbound rules
-		for port, portMaps := range container.HostConfig.PortBindings {
-			containerPort := port.Port()
-			// List is non empty if port is published
-			if len(portMaps) > 0 {
-				ufwRulesV4 := []UfwRule{}
-				ufwRulesV6 := []UfwRule{}
-				if container.Config.Labels["UFW_ALLOW_FROM"] != "" {
-					ufwAllowFromLabelParsed := strings.Split(container.Config.Labels["UFW_ALLOW_FROM"], ";")
-
-					for _, allowFrom := range ufwAllowFromLabelParsed {
-						ip := strings.Split(allowFrom, "-")
-
-						// First element should be always valid IP Address or CIDR
-						validIP, isIPv6 := checkIP(ip[0])
-						if !validIP {
-							validIP, isIPv6 = checkCIDR(ip[0])
-							if !validIP {
-								log.Printf("ufw-docker-automated: Address %s is not valid!\n", ip[0])
-								continue
-							}
-						}
-						var ufwRuleToUse *[]UfwRule
-						if isIPv6 {
-							ufwRuleToUse = &ufwRulesV6
-						} else {
-							ufwRuleToUse = &ufwRulesV4
-						}
-
-						// Example: 172.10.5.0-LAN or 172.10.5.0-80
-						//          fe80::1-Lan or fe80::1-80
-						if len(ip) == 2 {
-							labelPort := ip[1]
-							if labelPort != containerPort {
-								continue
-							}
-							if _, err := strconv.Atoi(ip[1]); err == nil {
-								// case: 172.10.5.0-80
-								// case: fe80::1-80
-								*ufwRuleToUse = append(*ufwRuleToUse, UfwRule{CIDR: ip[0], Port: ip[1], Proto: port.Proto()})
-							} else {
-								// case: 172.10.5.0-LAN
-								// case: fe80::1-Lan
-								*ufwRuleToUse = append(*ufwRuleToUse, UfwRule{CIDR: ip[0], Port: port.Port(), Proto: port.Proto(), Comment: fmt.Sprintf(" %s", ip[1])})
-							}
-							// Example: 172.10.5.0-80-LAN
-							// Example: fe80::1-80-Lan
-						} else if len(ip) == 3 {
-							*ufwRuleToUse = append(*ufwRuleToUse, UfwRule{CIDR: ip[0], Port: ip[1], Proto: port.Proto(), Comment: fmt.Sprintf(" %s", ip[2])})
-						} else {
-							// Example: 172.10.5.0
-							// Example: fe80::1-80
-							*ufwRuleToUse = append(*ufwRuleToUse, UfwRule{CIDR: ip[0], Port: port.Port(), Proto: port.Proto()})
-						}
-					}
-				} else {
-					ufwRulesV4 = append(ufwRulesV4, UfwRule{CIDR: "any", Port: port.Port(), Proto: port.Proto()})
-					ufwRulesV6 = append(ufwRulesV6, UfwRule{CIDR: "any", Port: port.Port(), Proto: port.Proto()})
-				}
-
-				// Seperate IPv4 and v6 incase if we ever need to do them diffrently.
-				createAllowInRules(&ufwRulesV4, &containerIPv4s, containerName, containerID)
-				createAllowInRules(&ufwRulesV6, &containerIPv6s, containerName, containerID)
-
-				// Seperate rules for deleting later.
-				cachedContainer.UfwInboundRulesV4 = append(cachedContainer.UfwInboundRulesV4, ufwRulesV4...)
-				cachedContainer.UfwInboundRulesV6 = append(cachedContainer.UfwInboundRulesV6, ufwRulesV6...)
-				// ufw route allow proto tcp from any to 172.17.0.2 port 80 comment "Comment"
-				// ufw route allow proto <tcp|udp> <source> to <container_ip> port <port> comment <comment>
-				// ufw route delete allow proto tcp from any to 172.17.0.2 port 80 comment "Comment"
-				// ufw route delete allow proto <tcp|udp> <source> to <container_ip> port <port> comment <comment>
-			}
+		managed := strings.TrimSpace(inspected.Config.Labels["UFW_MANAGED"])
+		if managed == "" || strings.EqualFold(managed, "false") {
+			continue
 		}
-
-		// Handle outbound rules
-		if container.Config.Labels["UFW_DENY_OUT"] == "TRUE" {
-
-			if container.Config.Labels["UFW_ALLOW_TO"] != "" {
-				ufwRulesV4 := []UfwRule{}
-				ufwRulesV6 := []UfwRule{}
-				ufwAllowToLabelParsed := strings.Split(container.Config.Labels["UFW_ALLOW_TO"], ";")
-
-				for _, allowTo := range ufwAllowToLabelParsed {
-					ip := strings.Split(allowTo, "-")
-
-					// First element should be always valid IP Address or CIDR
-					validIP, isIPv6 := checkIP(ip[0])
-					if !validIP {
-						validIP, isIPv6 = checkCIDR(ip[0])
-						if !validIP {
-							log.Printf("ufw-docker-automated: Address %s is not valid!\n", ip[0])
-							continue
-						}
-					}
-					var ufwRuleToUse *[]UfwRule
-					if isIPv6 {
-						ufwRuleToUse = &ufwRulesV6
-					} else {
-						ufwRuleToUse = &ufwRulesV4
-					}
-
-					// Example: 172.10.5.0-LAN or 172.10.5.0-80
-					//          fe80::1-Lan or fe80::1-80
-					if len(ip) == 2 {
-						if _, err := strconv.Atoi(ip[1]); err == nil {
-							// case: 172.10.5.0-80
-							// case: fe80::1-80
-							*ufwRuleToUse = append(*ufwRuleToUse, UfwRule{CIDR: ip[0], Port: ip[1]})
-						} else {
-							// case: 172.10.5.0-LAN
-							// case: fe80::1-LAN
-							*ufwRuleToUse = append(*ufwRuleToUse, UfwRule{CIDR: ip[0], Comment: fmt.Sprintf(" %s", ip[1])})
-						}
-						// Example: 172.10.5.0-80-LAN
-						// Example: fe80::1-80-Lan
-					} else if len(ip) == 3 {
-						*ufwRuleToUse = append(*ufwRuleToUse, UfwRule{CIDR: ip[0], Port: ip[1], Comment: fmt.Sprintf(" %s", ip[2])})
-					} else {
-						// Example: 172.10.5.0
-						// Example: fe80::1
-						*ufwRuleToUse = append(*ufwRuleToUse, UfwRule{CIDR: ip[0]})
-					}
-				}
-
-				// Seperate IPv4 and v6 incase if we ever need to do them diffrently.
-				createAllowOutRules(&ufwRulesV4, &containerIPv4s, containerName, containerID)
-				createAllowOutRules(&ufwRulesV6, &containerIPv6s, containerName, containerID)
-
-				// Seperate rules for deleting later.
-				cachedContainer.UfwOutboundRulesV4 = append(cachedContainer.UfwOutboundRulesV4, ufwRulesV4...)
-				cachedContainer.UfwOutboundRulesV6 = append(cachedContainer.UfwOutboundRulesV6, ufwRulesV6...)
+		if !strings.EqualFold(managed, "true") {
+			return nil, fmt.Errorf("container %q: UFW_MANAGED must be TRUE or FALSE (got %q)", inspected.Name, managed)
+		}
+		containerRules, err := desiredContainerRules(inspected)
+		if err != nil {
+			return nil, fmt.Errorf("container %q: %w", inspected.Name, err)
+		}
+		for _, rule := range containerRules {
+			normalized, err := NormalizeRule(rule)
+			if err != nil {
+				return nil, fmt.Errorf("container %q: %w", inspected.Name, err)
 			}
-
-			// Handle deny all out
-			createDenyOutRules(&containerIPv4s, containerName, containerID)
-			createDenyOutRules(&containerIPv6s, containerName, containerID)
+			// UFW updates the comment of an existing identical selector. Keep
+			// one stable comment when labels describe the same match twice.
+			key := normalized.MatchKey()
+			if previous, found := rules[key]; !found || normalized.Comment < previous.Comment {
+				rules[key] = normalized
+			}
 		}
 	}
+	result := make([]Rule, 0, len(rules))
+	for _, rule := range rules {
+		result = append(result, rule)
+	}
+	sort.Slice(result, func(i, j int) bool { return result[i].Key() < result[j].Key() })
+	return result, nil
+}
+
+func desiredContainerRules(inspected container.InspectResponse) ([]Rule, error) {
+	if !containerIDPattern.MatchString(inspected.ID) {
+		return nil, fmt.Errorf("invalid container ID %q", inspected.ID)
+	}
+	name := strings.TrimPrefix(inspected.Name, "/")
+	if !containerNamePattern.MatchString(name) {
+		return nil, fmt.Errorf("invalid container name %q", inspected.Name)
+	}
+	comment := "ufw-docker-automated:" + inspected.ID[:12] + " " + name
+	if err := validateComment(comment); err != nil {
+		return nil, err
+	}
+	addresses, err := containerAddresses(inspected)
+	if err != nil {
+		return nil, err
+	}
+	ports, err := containerPublishedPorts(inspected)
+	if err != nil {
+		return nil, err
+	}
+	labels := inspected.Config.Labels
+	inbound, err := parseRequestedRules(labels["UFW_ALLOW_FROM"])
+	if err != nil {
+		return nil, fmt.Errorf("UFW_ALLOW_FROM: %w", err)
+	}
+	outbound, err := parseRequestedRules(labels["UFW_ALLOW_TO"])
+	if err != nil {
+		return nil, fmt.Errorf("UFW_ALLOW_TO: %w", err)
+	}
+	denyValue := strings.TrimSpace(labels["UFW_DENY_OUT"])
+	denyOutbound := strings.EqualFold(denyValue, "true")
+	if denyValue != "" && !denyOutbound && !strings.EqualFold(denyValue, "false") {
+		return nil, fmt.Errorf("UFW_DENY_OUT must be TRUE or FALSE")
+	}
+	// Validate comments even when their explicit port is not published.
+	for _, requested := range append(append([]requestedRule{}, inbound...), outbound...) {
+		if err := validateComment(ruleComment(comment, requested.comment)); err != nil {
+			return nil, err
+		}
+	}
+	if len(inbound) == 0 {
+		inbound = []requestedRule{{address: "any"}}
+	}
+	var result []Rule
+	for _, address := range addresses {
+		family := address.BitLen()
+		for _, port := range ports {
+			for _, requested := range inbound {
+				if requested.family != 0 && requested.family != family || requested.port != "" && requested.port != port.port {
+					continue
+				}
+				result = append(result, Rule{Action: "allow", From: requested.address, To: address.String(), Port: port.port, Proto: port.proto, Comment: ruleComment(comment, requested.comment)})
+			}
+		}
+		if !denyOutbound {
+			continue
+		}
+		for _, requested := range outbound {
+			if requested.family == family {
+				result = append(result, Rule{Action: "allow", From: address.String(), To: requested.address, Port: requested.port, Comment: ruleComment(comment, requested.comment)})
+			}
+		}
+		result = append(result, Rule{Action: "deny", From: address.String(), To: "any", Comment: comment})
+	}
+	return result, nil
+}
+
+func ruleComment(base, requested string) string {
+	if requested == "" {
+		return base
+	}
+	return base + " " + requested
+}
+
+func parseRequestedRules(value string) ([]requestedRule, error) {
+	for _, ch := range value {
+		if unicode.IsControl(ch) || ch == '\'' {
+			return nil, fmt.Errorf("label contains a control character or apostrophe")
+		}
+	}
+	if strings.TrimSpace(value) == "" {
+		return nil, nil
+	}
+	var result []requestedRule
+	for _, entry := range strings.Split(value, ";") {
+		parts := strings.SplitN(strings.TrimSpace(entry), "-", 3)
+		address, family, err := normalizeAddress(parts[0], false)
+		if err != nil {
+			return nil, err
+		}
+		requested := requestedRule{address: address, family: family}
+		if len(parts) > 1 {
+			if parts[1] == "" {
+				return nil, fmt.Errorf("empty port or comment in %q", entry)
+			}
+			digits := true
+			for _, ch := range parts[1] {
+				if ch < '0' || ch > '9' {
+					digits = false
+				}
+			}
+			if digits {
+				requested.port, err = normalizePort(parts[1])
+				if err != nil {
+					return nil, err
+				}
+				if len(parts) == 3 {
+					requested.comment = strings.TrimSpace(parts[2])
+					if requested.comment == "" {
+						return nil, fmt.Errorf("empty comment in %q", entry)
+					}
+				}
+			} else {
+				requested.comment = strings.TrimSpace(strings.Join(parts[1:], "-"))
+				if requested.comment == "" {
+					return nil, fmt.Errorf("empty comment in %q", entry)
+				}
+			}
+		}
+		result = append(result, requested)
+	}
+	return result, nil
+}
+
+func containerAddresses(inspected container.InspectResponse) ([]netip.Addr, error) {
+	if inspected.HostConfig != nil {
+		mode := inspected.HostConfig.NetworkMode
+		if mode.IsHost() || mode.IsContainer() || mode.IsNone() {
+			return nil, fmt.Errorf("network mode %q has no independently managed routed address", mode)
+		}
+	}
+	if inspected.NetworkSettings == nil {
+		return nil, fmt.Errorf("missing network settings")
+	}
+	addresses := make(map[netip.Addr]bool)
+	add := func(value string, family int) error {
+		if value == "" {
+			return nil
+		}
+		address, err := netip.ParseAddr(value)
+		if err != nil || address.Zone() != "" {
+			return fmt.Errorf("invalid container address %q", value)
+		}
+		address = address.Unmap()
+		if address.BitLen() != family || address.IsUnspecified() || address.IsMulticast() || address.IsLoopback() {
+			return fmt.Errorf("invalid container address %q", value)
+		}
+		addresses[address] = true
+		return nil
+	}
+	for _, endpoint := range inspected.NetworkSettings.Networks {
+		if endpoint == nil {
+			continue
+		}
+		if err := add(endpoint.IPAddress, 32); err != nil {
+			return nil, err
+		}
+		if err := add(endpoint.GlobalIPv6Address, 128); err != nil {
+			return nil, err
+		}
+	}
+	if len(addresses) == 0 {
+		if err := add(inspected.NetworkSettings.IPAddress, 32); err != nil {
+			return nil, err
+		}
+		if err := add(inspected.NetworkSettings.GlobalIPv6Address, 128); err != nil {
+			return nil, err
+		}
+	}
+	if len(addresses) == 0 {
+		return nil, fmt.Errorf("running managed container has no routed IP address")
+	}
+	result := make([]netip.Addr, 0, len(addresses))
+	for address := range addresses {
+		result = append(result, address)
+	}
+	sort.Slice(result, func(i, j int) bool { return result[i].Less(result[j]) })
+	return result, nil
+}
+
+func containerPublishedPorts(inspected container.InspectResponse) ([]publishedPort, error) {
+	bindings := inspected.NetworkSettings.Ports
+	if bindings == nil && inspected.HostConfig != nil {
+		bindings = inspected.HostConfig.PortBindings
+	}
+	var result []publishedPort
+	for port, mappings := range bindings {
+		if len(mappings) == 0 {
+			continue
+		}
+		publicBinding := false
+		for _, binding := range mappings {
+			if binding.HostIP == "" {
+				publicBinding = true
+				continue
+			}
+			address, err := netip.ParseAddr(binding.HostIP)
+			if err != nil || address.Zone() != "" {
+				return nil, fmt.Errorf("invalid published host address %q", binding.HostIP)
+			}
+			if !address.Unmap().IsLoopback() {
+				publicBinding = true
+			}
+		}
+		// Local-only publication must not grant general routed access. A
+		// public host binding may proxy across address families, so its family
+		// does not restrict the container destination family.
+		if !publicBinding {
+			continue
+		}
+		parts := strings.Split(string(port), "/")
+		if len(parts) > 2 {
+			return nil, fmt.Errorf("invalid published port %q", port)
+		}
+		parsedPort, err := normalizePort(parts[0])
+		if err != nil {
+			return nil, err
+		}
+		proto := "tcp"
+		if len(parts) == 2 {
+			proto = parts[1]
+		}
+		if proto != "tcp" && proto != "udp" {
+			return nil, fmt.Errorf("unsupported published port protocol %q", proto)
+		}
+		result = append(result, publishedPort{port: parsedPort, proto: proto})
+	}
+	sort.Slice(result, func(i, j int) bool {
+		if result[i].port != result[j].port {
+			return result[i].port < result[j].port
+		}
+		return result[i].proto < result[j].proto
+	})
+	return result, nil
 }

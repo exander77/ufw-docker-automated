@@ -1,0 +1,25 @@
+#!/bin/sh
+set -eu
+
+case "${1:-}" in
+    remove|purge)
+        local_unit=/etc/systemd/system/ufw-docker-automated.service
+        packaged_unit=/usr/lib/systemd/system/ufw-docker-automated.service
+        migration_marker=/var/lib/ufw-docker-automated/legacy-systemd/packaged-unit-link
+        # Only remove the compatibility link created by our legacy migration.
+        # Keep administrator replacements, service masks, and recovery backups.
+        if [ -f "$migration_marker" ] && [ ! -L "$migration_marker" ] &&
+            [ "$(cat -- "$migration_marker")" = "$packaged_unit" ]; then
+            if [ -L "$local_unit" ] && [ "$(readlink -- "$local_unit")" = "$packaged_unit" ]; then
+                rm -f -- "$local_unit"
+            fi
+            rm -f -- "$migration_marker"
+        fi
+        if [ -d /run/systemd/system ]; then
+            systemctl --system daemon-reload || true
+        fi
+        ;;
+esac
+if [ "${1:-}" = purge ] && command -v deb-systemd-helper >/dev/null 2>&1; then
+    deb-systemd-helper purge ufw-docker-automated.service >/dev/null || true
+fi

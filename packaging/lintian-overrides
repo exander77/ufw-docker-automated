@@ -1,0 +1,4 @@
+# Go is intentionally built with CGO_ENABLED=0 and has no shared-library dependency.
+ufw-docker-automated: statically-linked-binary *usr/bin/ufw-docker-automated*
+# Check this package's installed binary, not an older manual copy in /usr/local/bin.
+ufw-docker-automated: command-with-path-in-maintainer-script /usr/bin/ufw-docker-automated (plain script) [postinst:*]

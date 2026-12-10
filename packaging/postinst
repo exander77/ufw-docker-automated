@@ -1,0 +1,203 @@
+#!/bin/sh
+set -eu
+
+if [ "${1:-}" = configure ]; then
+    service_name=ufw-docker-automated.service
+    unit_directory=/etc/systemd/system
+    local_unit="$unit_directory/$service_name"
+    packaged_unit="/usr/lib/systemd/system/$service_name"
+    legacy_dropins="$local_unit.d"
+    legacy_binary=/usr/local/bin/ufw-docker-automated
+    backup_root=/var/lib/ufw-docker-automated/legacy-systemd
+    backup_directory=
+    service_masked=false
+    migrate_unit=false
+    remove_legacy_dropins=false
+    remove_legacy_binary=false
+
+    fail_migration() {
+        printf '%s\n' "ufw-docker-automated: ERROR: $*" >&2
+        exit 1
+    }
+
+    ensure_backup_directory() {
+        if [ -n "$backup_directory" ]; then
+            return
+        fi
+        # Backups can contain administrator configuration; keep them private.
+        saved_umask=$(umask)
+        umask 077
+        install -d -m 0700 -- "$backup_root" ||
+            fail_migration "Cannot create private backup directory $backup_root; legacy files were preserved."
+        backup_directory=$(mktemp -d "$backup_root/migration.XXXXXXXXXX") ||
+            fail_migration 'Cannot allocate a service backup; legacy files were preserved.'
+        umask "$saved_umask"
+    }
+
+    backup_legacy_path() {
+        ensure_backup_directory
+        cp -a -- "$1" "$backup_directory/$2" ||
+            fail_migration "Cannot back up $1 to $backup_directory/$2; legacy files were preserved."
+    }
+
+    # A manually installed full unit takes precedence over the packaged unit.
+    # Keep its exact contents (or symlink) before switching this path to a link:
+    # existing enablement links may themselves point at this local unit.
+    if [ -e "$local_unit" ] || [ -L "$local_unit" ]; then
+        resolved_unit=$(readlink -f -- "$local_unit" || true)
+        resolved_packaged_unit=$(readlink -f -- "$packaged_unit" || true)
+        if [ "$resolved_unit" = /dev/null ] || { [ -f "$local_unit" ] && [ ! -s "$local_unit" ]; }; then
+            service_masked=true
+            printf '%s\n' "ufw-docker-automated: Preserving the existing service mask at $local_unit; automatic restart is skipped." >&2
+        elif [ -L "$local_unit" ] && [ -n "$resolved_packaged_unit" ] && [ "$resolved_unit" = "$resolved_packaged_unit" ]; then
+            : # Already follows the packaged unit, including relative symlinks.
+        else
+            if [ ! -f "$local_unit" ] && [ ! -L "$local_unit" ]; then
+                fail_migration "Cannot migrate $local_unit: expected a regular file or symlink."
+            fi
+            if [ ! -s "$packaged_unit" ]; then
+                fail_migration "The packaged service $packaged_unit is missing or empty; legacy files were preserved."
+            fi
+            migrate_unit=true
+        fi
+    fi
+
+    if [ -e "$legacy_dropins" ] || [ -L "$legacy_dropins" ]; then
+        if [ "$migrate_unit" = true ]; then
+            # Overrides accompanying a full legacy unit can restore its old
+            # User or ExecStart settings unless they are migrated as well.
+            remove_legacy_dropins=true
+        elif [ -d "$legacy_dropins" ]; then
+            # Ordinary packaged-service overrides remain supported. Identify
+            # an orphaned legacy override by an executable directive using the
+            # one known obsolete binary path, never arbitrary ExecStart paths.
+            for dropin in "$legacy_dropins"/*.conf; do
+                if [ -f "$dropin" ] &&
+                    grep -E '^[[:space:]]*Exec[A-Za-z]*[[:space:]]*=' "$dropin" |
+                    grep -Eq '/usr/local/bin/ufw-docker-automated([^[:alnum:]_.-]|$)'; then
+                    remove_legacy_dropins=true
+                    break
+                fi
+            done
+        fi
+    fi
+    if [ -e "$legacy_binary" ] || [ -L "$legacy_binary" ]; then
+        if [ ! -f "$legacy_binary" ] && [ ! -L "$legacy_binary" ]; then
+            fail_migration "Cannot clean $legacy_binary: expected a regular file or symlink."
+        fi
+        remove_legacy_binary=true
+    fi
+
+    # Finish every backup before changing any legacy path. cp -a preserves
+    # symlinks themselves, including dangling links, without following targets.
+    if [ "$migrate_unit" = true ]; then
+        backup_legacy_path "$local_unit" "$service_name"
+    fi
+    if [ "$remove_legacy_dropins" = true ]; then
+        backup_legacy_path "$legacy_dropins" "$service_name.d"
+    fi
+    if [ "$remove_legacy_binary" = true ]; then
+        ensure_backup_directory
+        mkdir -m 0700 -- "$backup_directory/legacy-binary" ||
+            fail_migration 'Cannot prepare the old binary backup; legacy files were preserved.'
+        backup_legacy_path "$legacy_binary" legacy-binary/ufw-docker-automated
+    fi
+
+    if [ "$migrate_unit" = true ]; then
+        # The marker lets package removal clean up only the compatibility link
+        # installed here, while preserving later administrator replacements.
+        saved_umask=$(umask)
+        umask 077
+        if ! printf '%s\n' "$packaged_unit" > "$backup_root/packaged-unit-link"; then
+            fail_migration 'Cannot record ownership of the packaged service link; legacy files were preserved.'
+        fi
+        umask "$saved_umask"
+
+        # Stage on the same filesystem so replacing the unit is atomic.
+        # A failed backup or replacement leaves the original unit in place.
+        if ! staging_directory=$(mktemp -d "$unit_directory/.ufw-docker-automated-migration.XXXXXXXXXX"); then
+            fail_migration 'Cannot stage the packaged service link; legacy files were preserved.'
+        fi
+        if ! ln -s -- "$packaged_unit" "$staging_directory/$service_name"; then
+            rmdir -- "$staging_directory" || true
+            fail_migration 'Cannot create the packaged service link; legacy files were preserved.'
+        fi
+    fi
+    # Remove old overrides before replacing the full unit. If interrupted here,
+    # the next configure still recognizes the legacy full unit and retries.
+    if [ "$remove_legacy_dropins" = true ]; then
+        if ! rm -rf -- "$legacy_dropins"; then
+            if [ "$migrate_unit" = true ]; then
+                rm -f -- "$staging_directory/$service_name"
+                rmdir -- "$staging_directory" || true
+            fi
+            fail_migration "Cannot remove legacy overrides $legacy_dropins; their backup is at $backup_directory/$service_name.d."
+        fi
+        printf '%s\n' "ufw-docker-automated: Removed legacy service overrides; backup is at $backup_directory/$service_name.d."
+    fi
+    if [ "$migrate_unit" = true ]; then
+        if ! mv -Tf -- "$staging_directory/$service_name" "$local_unit"; then
+            rm -f -- "$staging_directory/$service_name"
+            rmdir -- "$staging_directory" || true
+            fail_migration "Cannot replace $local_unit; its backup is at $backup_directory/$service_name."
+        fi
+        rmdir -- "$staging_directory"
+        printf '%s\n' "ufw-docker-automated: Migrated $local_unit to the packaged service; previous unit backed up at $backup_directory/$service_name."
+    fi
+    printf '%s\n' 'Checking UFW/Docker forwarding prerequisites...'
+    installation_ready=false
+    if /usr/bin/ufw-docker-automated check --timeout=60s; then
+        installation_ready=true
+    else
+        cat >&2 <<'EOF'
+ufw-docker-automated: WARNING: UFW/Docker prerequisites are missing or could not be verified.
+The package is installed, but automatic service restart is skipped.
+Configure the forwarding rules as described in /usr/share/doc/ufw-docker-automated/README.Debian
+and the project README, then run: sudo ufw-docker-automated check
+After the check succeeds, explicitly start or restart ufw-docker-automated.service.
+An already running service keeps its previous process until explicitly restarted.
+No firewall settings were changed by this check.
+EOF
+    fi
+    # Record the unit's links so purge can clean up a manually enabled service.
+    # update-state does not enable or start the unit.
+    deb-systemd-helper update-state ufw-docker-automated.service >/dev/null || true
+    daemon_reload_ready=true
+    if [ -d /run/systemd/system ]; then
+        if systemctl --system daemon-reload; then
+            # try-restart preserves inactive services, while also upgrading an
+            # active manual installation on its first package installation.
+            if [ "$installation_ready" = true ] && [ "$service_masked" = false ]; then
+                if ! deb-systemd-invoke try-restart ufw-docker-automated.service; then
+                    cat >&2 <<'EOF'
+ufw-docker-automated: WARNING: Automatic service restart failed.
+The service files were installed, but the service may still run the previous process or be stopped.
+Inspect systemctl status ufw-docker-automated.service and its journal, fix the errors,
+then explicitly restart ufw-docker-automated.service.
+EOF
+                fi
+            fi
+        else
+            daemon_reload_ready=false
+            cat >&2 <<'EOF'
+ufw-docker-automated: ERROR: systemd could not reload the installed service files.
+Automatic service restart is skipped; systemd may still have the previous unit loaded.
+Package configuration remains incomplete. Run sudo systemctl daemon-reload,
+fix any reported errors, then run: sudo dpkg --configure ufw-docker-automated
+EOF
+        fi
+    fi
+    if [ "$remove_legacy_binary" = true ]; then
+        if [ "$daemon_reload_ready" = true ]; then
+            if ! rm -f -- "$legacy_binary"; then
+                fail_migration "Cannot remove $legacy_binary; its backup is at $backup_directory/legacy-binary/ufw-docker-automated."
+            fi
+            printf '%s\n' "ufw-docker-automated: Removed $legacy_binary; backup is at $backup_directory/legacy-binary/ufw-docker-automated."
+        else
+            printf '%s\n' "ufw-docker-automated: WARNING: Cleanup of $legacy_binary is deferred; the previous cached unit may still need it." >&2
+        fi
+    fi
+    if [ "$daemon_reload_ready" = false ]; then
+        exit 1
+    fi
+fi

@@ -1,0 +1,18 @@
+ufw-docker-automated (0.12.0~dev.2) unstable; urgency=medium
+
+  * Accept validated rendered YAML for Docker Compose v2.25.0 compatibility.
+  * Distinguish invalid Compose output and policy types without revealing
+    configuration secrets; retain fail-before-mutation behavior.
+
+ -- ufw-docker-automated maintainers <shinebayar-g@users.noreply.github.com>  Sat, 03 Oct 2026 12:00:00 +0000
+
+ufw-docker-automated (0.12.0~dev.1) unstable; urgency=medium
+
+  * Reconcile all rules against running containers and Compose configuration.
+  * Add dry-run previews and repair missed rules after container restarts.
+  * Package the executable and an opt-in systemd service for Debian and Ubuntu.
+  * Check UFW/Docker forwarding prerequisites during installation and upgrades.
+  * Migrate legacy systemd services and remove obsolete local binaries, keeping
+    private recovery backups and preserving service enablement and masks.
+
+ -- ufw-docker-automated maintainers <shinebayar-g@users.noreply.github.com>  Sat, 03 Oct 2026 00:00:00 +0000
